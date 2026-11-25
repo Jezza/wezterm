@@ -399,8 +399,17 @@ impl WindowOps for WaylandWindow {
     }
 
     fn close(&self) {
-        WaylandConnection::with_window_inner(self.0, |inner| {
+        let window_id = self.0;
+        WaylandConnection::with_window_inner(window_id, move |inner| {
             inner.close();
+            // Remove the window from the maps, otherwise it, and the
+            // TermWindow and GPU resources that it owns, are never dropped.
+            let conn = WaylandConnection::get().unwrap().wayland();
+            let mut state = conn.wayland_state.borrow_mut();
+            if let Some(window) = inner.window.as_ref() {
+                state.surface_to_pending.remove(&window.wl_surface().id());
+            }
+            state.windows.borrow_mut().remove(&window_id);
             Ok(())
         });
     }
@@ -616,10 +625,20 @@ pub struct WaylandWindowInner {
     ext_background_effect_surface: Option<ExtBackgroundEffectSurfaceV1>,
 }
 
+impl Drop for WaylandWindowInner {
+    fn drop(&mut self) {
+        // The GPU surface of the TermWindow owned by events, and the
+        // GL surface, render to the wl_surface of window, so they
+        // must be dropped before it.
+        self.events = WindowEventSender::new(|_, _| {});
+        self.wegl_surface.take();
+        self.gl_state.take();
+    }
+}
+
 impl WaylandWindowInner {
     fn close(&mut self) {
         self.events.dispatch(WindowEvent::Destroyed);
-        self.window.take();
     }
 
     fn show(&mut self) {
@@ -1146,7 +1165,7 @@ impl WaylandWindowInner {
         }
     }
 
-    pub(crate) fn emit_focus(&mut self, mapper: &mut KeyboardWithFallback, focused: bool) {
+    pub(crate) fn emit_focus(&mut self, mapper: Option<&mut KeyboardWithFallback>, focused: bool) {
         // Clear the modifiers when we change focus, otherwise weird
         // things can happen.  For instance, if we lost focus because
         // CTRL+SHIFT+N was pressed to spawn a new window, we'd be
@@ -1154,7 +1173,9 @@ impl WaylandWindowInner {
         // be left in a broken state.
 
         self.modifiers = Modifiers::NONE;
-        mapper.update_modifier_state(0, 0, 0, 0);
+        if let Some(mapper) = mapper {
+            mapper.update_modifier_state(0, 0, 0, 0);
+        }
         self.key_repeat.take();
         self.events.dispatch(WindowEvent::FocusChanged(focused));
         self.text_cursor.take();
@@ -1180,10 +1201,10 @@ impl WaylandWindowInner {
                     .map(|c| u32::from_ne_bytes(c.try_into().unwrap()))
                     .collect::<Vec<_>>();
                 log::trace!("keyboard event: Enter with keys: {:?}", key_codes);
-                self.emit_focus(mapper, true);
+                self.emit_focus(Some(mapper), true);
             }
             WlKeyboardEvent::Leave { .. } => {
-                self.emit_focus(mapper, false);
+                self.emit_focus(Some(mapper), false);
             }
             WlKeyboardEvent::Key { key, state, .. } => {
                 if let Some(event) = mapper.process_wayland_key(
